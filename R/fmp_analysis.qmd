@@ -1,0 +1,1843 @@
+---
+title: "Fish After Dock"
+subtitle: "The current and historical landscape of West Coast Seafood Processing (1993-2023)"
+author: "Josephine Cardelle"
+date: last-modified
+execute: 
+  warning: false
+  message: false
+format:
+  html:
+    code-fold: true
+    code-summary: "Show the code"
+    toc: true
+editor_options: 
+  chunk_output_type: console
+---
+
+
+## About
+
+This qmd contains the code for the figures and analysis in the paper "What happens to the fish after the dock: value, product forms, seasonality and plant portfolios across the West Coast fishery management plans, 1993–2023"
+
+The analysis uses NOAA's Processed Products survey for processing activity at plants located in Washington, Oregon, and California. Products are classified into analytical management groups using the crosswalk developed in 01_crosswalk_decisions.R, with additional product-context classifications from 02_product_context.R. The primary analyses use the West Coast-comparable product subset defined in 03_build_panel.R. This subset excludes selected products associated with regions outside of the US West Coast.All processed values are expressed in constant 2023 dollars using the BEA GDP implicit price deflator.
+
+
+# Setup
+
+```{r}
+# Load libraries
+library(tidyverse)
+library(here)
+library(janitor)
+library(readxl)
+library(patchwork)
+library(knitr)
+```
+
+
+```{r}
+# Load data
+# Prepared processing panel from 03_build_panel.R
+wc_panel <- readRDS(here("data/confidential_wc_panel.rds"))
+
+# Employment data
+pp_employment_70_22 <- read_excel(here("data/pp_employment.xlsx")) %>%
+  clean_names()
+
+pp_employment_23 <- read_excel(here("data/pp_employment2023_.xlsx")) %>%
+  clean_names()
+
+# Figure style
+source(here("R", "figure_style.R"))
+
+# PacFIN data
+pacfin_monthly <- readRDS(here("data/pacfin_tables_monthly.RDS"))
+
+
+# GDP deflator
+gdp_deflator <- read_csv(here("data/A191RD3A086NBEA.csv"), show_col_types = FALSE)
+
+# Address info
+pp_address <- read_excel(here("data/pp_address_23.xlsx")) %>% clean_names()
+
+# Port groups
+iopac_lt <- read_csv(here("data/iopac_lt.csv"), show_col_types = FALSE) %>% 
+  clean_names()
+```
+
+```{r}
+# Study period
+year_start <- 1993
+year_end <- 2023
+
+# Restrict to analysis years
+wc_panel <- wc_panel %>%
+  filter(between(year, year_start, year_end))
+
+# Check required variables
+required_cols <- c(
+  "pp_idnum", "year", "pp_code",
+  "pounds", "dollars", "real",
+  "fmp", "fmp_name", "form",
+  "wc_comparable", "state"
+)
+
+```
+
+
+
+## Data preparation
+
+```{r}
+# Full sample at wc plants
+pp_full <- wc_panel
+
+# West coast comparable products
+pp_comparable <- wc_panel %>%
+  filter(wc_comparable)
+
+# Qunatity excluded by comparable
+sample_summary <- bind_rows(
+  pp_full %>%
+    mutate(sample = "All West Coast plant products"),
+
+  pp_comparable %>%
+    mutate(sample = "West Coast-comparable products")
+) %>%
+  group_by(sample) %>%
+  summarise(
+    n_plants = n_distinct(pp_idnum),
+    n_plant_years = n_distinct(pp_idnum, year),
+    n_product_codes = n_distinct(pp_code),
+    total_pounds_billion = sum(pounds, na.rm = TRUE) / 1e9,
+    total_value_billion_2023 = sum(real, na.rm = TRUE) / 1e9,
+    .groups = "drop"
+  )
+
+kable(
+  sample_summary,
+  digits = 2
+)
+
+# Quantity excluded for each group
+exclusion_summary <- wc_panel %>%
+  group_by(fmp, fmp_name) %>%
+  summarise(
+    total_value = sum(real, na.rm = TRUE),
+    excluded_value = sum(
+      real[!wc_comparable],
+      na.rm = TRUE
+    ),
+    pct_excluded = 100 * excluded_value / total_value,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(pct_excluded))
+
+kable(
+  exclusion_summary %>%
+    select(fmp_name, pct_excluded),
+  digits = 1
+)
+```
+
+```{r}
+# Combine employment datasets
+pp_employment <- bind_rows(
+  pp_employment_70_22,
+  pp_employment_23
+)
+
+# Employment wide to long format
+employment_monthly <- pp_employment %>%
+  mutate(
+    pp_idnum = as.character(pp_idnum),
+    year = as.integer(year)
+  ) %>%
+  semi_join(
+    wc_panel %>% distinct(pp_idnum),
+    by = "pp_idnum"
+  ) %>%
+  filter(between(year, year_start, year_end)) %>%
+  pivot_longer(
+    cols = jan_emp:dec_emp,
+    names_to = "month",
+    values_to = "employees"
+  ) %>%
+  mutate(
+    month = match(
+      str_remove(month, "_emp"),
+      tolower(month.abb)
+    ),
+    employees = as.numeric(employees)
+  )
+
+# Mean annual employment for each plant
+employment_annual <- employment_monthly %>%
+  group_by(pp_idnum, year) %>%
+  summarise(
+    mean_employees = if (
+      all(is.na(employees))
+    ) NA_real_ else mean(employees, na.rm = TRUE),
+
+    months_reported = sum(!is.na(employees)),
+    .groups = "drop"
+  )
+
+```
+
+
+```{r}
+# Filter PacFIN monthly landings data
+pacfin_analysis <- pacfin_monthly %>%
+  filter(between(PACFIN_YEAR, year_start, year_end))
+
+# GDP deflator for PacFIN values
+gdp_deflator_annual <- gdp_deflator %>%
+  transmute(
+    year = as.integer(substr(observation_date, 1, 4)),
+    deflator = as.numeric(A191RD3A086NBEA)
+  )
+
+deflator_2023 <- gdp_deflator_annual %>%
+  filter(year == 2023) %>%
+  pull(deflator)
+
+# Aggregate PacFIN ex-vessel revenue by year and FMP and restrict crab to Dungeness 
+exvessel_annual <- pacfin_analysis %>%
+  filter(
+    MANAGEMENT_GROUP_CODE != "CRAB" |
+      PACFIN_SPECIES_CODE == "DCRB"
+  ) %>%
+  group_by(
+    year = PACFIN_YEAR,
+    fmp = MANAGEMENT_GROUP_CODE
+  ) %>%
+  summarise(
+    nominal_value = sum(
+      TOTAL_EXVESSEL_REVENUE, na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  left_join(gdp_deflator_annual, by = "year") %>%
+  mutate(
+    real_value = nominal_value *
+      deflator_2023 / deflator
+  )
+```
+
+
+
+
+
+
+# 3 Results
+
+## 3.1 Processed Products and Landings comparison
+```{r}
+# Processing vs. landings comparison table, 1993-2023
+
+comparison_years <- year_start:year_end
+
+comparison_fmps <- c(
+  "GRND", "SAMN", "CPEL", "HMSP",
+  "CRAB", "SRMP", "SHLL", "OTHR"
+)
+
+comparison_labels <- c(
+  GRND = "Pacific coast groundfish",
+  SAMN = "Salmon",
+  CPEL = "Coastal pelagic species",
+  HMSP = "Highly migratory species",
+  CRAB = "Dungeness crab",
+  SRMP = "Shrimp",
+  SHLL = "Shellfish",
+  OTHR = "Other / non-FMP"
+)
+
+# Annual processed pounds, value, and reporting plants
+pp_annual_comparison <- pp_comparable %>%
+  filter(between(year, year_start, year_end)) %>%
+  group_by(year, fmp) %>%
+  summarise(
+    pp_pounds = sum(pounds, na.rm = TRUE),
+    pp_value = sum(real, na.rm = TRUE),
+    n_plants = n_distinct(
+      pp_idnum[!is.na(real) & real > 0]
+    ),
+    .groups = "drop"
+  )
+
+# Annual landed pounds from PacFIN
+# Restrict crab to Dungeness to match comparable PP data
+landings_annual_comparison <- pacfin_analysis %>%
+  filter(
+    MANAGEMENT_GROUP_CODE != "CRAB" |
+      PACFIN_SPECIES_CODE == "DCRB"
+  ) %>%
+  group_by(
+    year = PACFIN_YEAR,
+    fmp = MANAGEMENT_GROUP_CODE
+  ) %>%
+  summarise(
+    landed_pounds = sum(
+      TOTAL_LANDED_WEIGHT_MTONS,
+      na.rm = TRUE
+    ) * 2204.62262,
+    .groups = "drop"
+  )
+
+# Annual ex-vessel value
+exvessel_comparison <- exvessel_annual %>%
+  select(
+    year,
+    fmp,
+    exvessel_value = real_value
+  )
+
+# Combine annual datasets
+comparison_annual <- tidyr::expand_grid(
+  year = comparison_years,
+  fmp = comparison_fmps
+) %>%
+  left_join(
+    pp_annual_comparison,
+    by = c("year", "fmp")
+  ) %>%
+  left_join(
+    landings_annual_comparison,
+    by = c("year", "fmp")
+  ) %>%
+  left_join(
+    exvessel_comparison,
+    by = c("year", "fmp")
+  ) %>%
+  mutate(
+    n_plants = replace_na(n_plants, 0L),
+
+    pounds_ratio = if_else(
+      !is.na(pp_pounds) &
+        !is.na(landed_pounds) &
+        landed_pounds > 0,
+      pp_pounds / landed_pounds,
+      NA_real_
+    ),
+
+    value_ratio = if_else(
+      !is.na(pp_value) &
+        !is.na(exvessel_value) &
+        exvessel_value > 0,
+      pp_value / exvessel_value,
+      NA_real_
+    )
+  )
+
+# Summarize by management group
+comparison_table <- comparison_annual %>%
+  group_by(fmp) %>%
+  summarise(
+    pp_landed_ratio = mean(
+      pounds_ratio, na.rm = TRUE
+    ),
+    pp_exvessel_ratio = mean(
+      value_ratio, na.rm = TRUE
+    ),
+    mean_plants = mean(n_plants),
+
+    n_years_pounds = sum(!is.na(pounds_ratio)),
+    n_years_value = sum(!is.na(value_ratio)),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    management_group = unname(comparison_labels[fmp])
+  ) %>%
+  arrange(match(fmp, comparison_fmps))
+
+# Display table
+comparison_table_display <- comparison_table %>%
+  transmute(
+    `Management group` = management_group,
+    `PP pounds / landed pounds` =
+      round(pp_landed_ratio, 2),
+    `PP value / ex-vessel value` =
+      round(pp_exvessel_ratio, 2),
+    `Plants / year` =
+      round(mean_plants, 1)
+  )
+
+knitr::kable(
+  comparison_table_display,
+  caption = paste(
+    "Comparison of reported processing and West Coast",
+    "commercial landings by management group, 1993-2023."
+  )
+)
+```
+
+
+## Table 1 - Summary characteristics
+
+```{r}
+# Table 1 Summary characteristics by management group
+fmp_order <- c(
+  "GRND", "SAMN", "HMSP", "CPEL",
+  "CRAB", "SRMP", "SHLL", "OTHR"
+)
+
+fmp_labels <- c(
+  GRND = "Groundfish",
+  SAMN = "Salmon",
+  HMSP = "Highly migratory species",
+  CPEL = "Coastal pelagics",
+  CRAB = "Dungeness crab",
+  SRMP = "Shrimp",
+  SHLL = "Shellfish",
+  OTHR = "Other/non-FMP"
+)
+
+study_years <- 1993:2023
+
+# Calculate annual processing by management group
+annual_fmp <- pp_comparable %>%
+  group_by(year, fmp) %>%
+  summarise(
+    pounds = sum(pounds, na.rm = TRUE),
+    real_value = sum(real, na.rm = TRUE),
+    n_plants = n_distinct(
+      pp_idnum[!is.na(real) & real > 0]
+    ),
+    .groups = "drop"
+  ) %>%
+  complete(
+    year = study_years,
+    fmp = fmp_order,
+    fill = list(
+      pounds = 0,
+      real_value = 0,
+      n_plants = 0
+    )
+  )
+
+# Average annual values across the full study period
+fmp_summary <- annual_fmp %>%
+  group_by(fmp) %>%
+  summarise(
+    mean_annual_pounds = mean(pounds),
+    mean_annual_value = mean(real_value),
+    mean_annual_plants = mean(n_plants),
+    cumulative_value = sum(real_value),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    pct_total_value =
+      100 * cumulative_value / sum(cumulative_value)
+  ) %>%
+  arrange(match(fmp, fmp_order))
+```
+
+```{r}
+# FMP dominance by plant-year
+# Total plant processed value, including excluded products and Other/non-FMP
+plant_total_value <- wc_panel %>%
+  group_by(pp_idnum, year) %>%
+  summarise(
+    total_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Comparable wc value by plant-year and FMP
+plant_fmp_value <- pp_comparable %>%
+  group_by(pp_idnum, year, fmp) %>%
+  summarise(
+    comparable_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Calculate FMP share of total plant value
+
+plant_fmp_share <- plant_fmp_value %>%
+  left_join(
+    plant_total_value,
+    by = c("pp_idnum", "year")
+  ) %>%
+  mutate(
+    value_share = if_else(
+      total_value > 0,
+      comparable_value / total_value,
+      NA_real_
+    )
+  )
+
+# Identify dominant management groups
+dominant_plant_years <- plant_fmp_share %>%
+  filter(
+    !is.na(value_share),
+    value_share >= 0.50,
+    fmp != "OTHR"
+  ) %>%
+  group_by(pp_idnum, year) %>%
+  mutate(n_qualifying_groups = n()) %>%
+  ungroup()
+
+# Check for ties
+dominant_plant_years %>%
+  count(n_qualifying_groups)
+
+# Exclude exact ties to avoid assigning the same plant-year's employment to multiple FMPs
+
+dominant_plant_years <- dominant_plant_years %>%
+  filter(n_qualifying_groups == 1) %>%
+  select(pp_idnum, year, fmp, value_share)
+
+
+# Mean employment at FMP-dominant plants
+employment_dominant <- dominant_plant_years %>%
+  inner_join(
+    employment_annual %>%
+      filter(!is.na(mean_employees)),
+    by = c("pp_idnum", "year")
+  )
+
+employment_summary <- employment_dominant %>%
+  group_by(fmp) %>%
+  summarise(
+    mean_employees = mean(mean_employees),
+    median_employees = median(mean_employees),
+    n_plant_years = n(),
+    n_plants = n_distinct(pp_idnum),
+    .groups = "drop"
+  )
+
+```
+
+
+```{r}
+
+# Create table 1
+table1 <- fmp_summary %>%
+  left_join(
+    employment_summary,
+    by = "fmp"
+  ) %>%
+  mutate(
+    management_group = unname(fmp_labels[fmp])
+  ) %>%
+  arrange(match(fmp, fmp_order))
+
+# Total processing across all comparable products
+annual_total <- pp_comparable %>%
+  group_by(year) %>%
+  summarise(
+    pounds = sum(pounds, na.rm = TRUE),
+    real_value = sum(real, na.rm = TRUE),
+    n_plants = n_distinct(
+      pp_idnum[!is.na(real) & real > 0]
+    ),
+    .groups = "drop"
+  ) %>%
+  complete(
+    year = study_years,
+    fill = list(
+      pounds = 0,
+      real_value = 0,
+      n_plants = 0
+    )
+  )
+
+# Format the main table
+table1_main <- table1 %>%
+  transmute(
+    `Management group` = management_group,
+    `Mean annual pounds (million)` =
+      round(mean_annual_pounds / 1e6, 2),
+    `Mean annual value (million 2023 USD)` =
+      round(mean_annual_value / 1e6, 2),
+    `Mean reporting plants/year` =
+      round(mean_annual_plants, 1),
+    `Mean employees/dominant plant` =
+      if_else(
+        !is.na(n_plants) & n_plants >= 3,
+        round(mean_employees, 1),
+        NA_real_
+      ),
+    `Share of total processed value (%)` =
+      round(pct_total_value, 1)
+  )
+
+# Add overall total row
+total_row <- tibble(
+  `Management group` = "Total",
+  `Mean annual pounds (million)` =
+    round(mean(annual_total$pounds) / 1e6, 2),
+  `Mean annual value (million 2023 USD)` =
+    round(mean(annual_total$real_value) / 1e6, 2),
+  `Mean reporting plants/year` =
+    round(mean(annual_total$n_plants), 1),
+  `Mean employees/dominant plant` = NA_real_,
+  `Share of total processed value (%)` = 100
+)
+
+table1_main <- bind_rows(
+  table1_main,
+  total_row
+)
+
+# Table 1
+kable(
+  table1_main,
+  caption = paste(
+    "Table 1. Summary characteristics of",
+    "West Coast seafood processing",
+    "by management group, 1993–2023."
+  )
+)
+
+```
+
+
+
+# 3.2 Composition of reported porcessed value across management groups
+
+
+```{r}
+
+# Processed value by year and FMP
+processing_annual <- pp_comparable %>%
+  group_by(year, fmp) %>%
+  summarise(
+    real_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Combine both datasets and calculate annual shares
+value_shares <- bind_rows(
+  processing_annual %>%
+    mutate(
+      sector = "A. Processed value"
+    ),
+  exvessel_annual %>%
+    select(year, fmp, real_value) %>%
+    mutate(
+      sector = "B. Ex-vessel value"
+    )
+) %>%
+  filter(fmp %in% fmp_order) %>%
+  group_by(sector) %>%
+  complete(
+    year = study_years,
+    fmp = fmp_order,
+    fill = list(real_value = 0)
+  ) %>%
+  group_by(sector, year) %>%
+  mutate(
+  value_share = if (sum(real_value) > 0) {
+    real_value / sum(real_value)
+  } else {
+    rep(NA_real_, n())
+  }
+) %>%
+  ungroup() %>%
+  mutate(
+    fmp_name = factor(
+      unname(fmp_labels[fmp]),
+      levels = unname(fmp_labels[rev(fmp_order)])
+    ),
+    sector = factor(
+      sector,
+      levels = c(
+        "A. Processed value",
+        "B. Ex-vessel value"
+      )
+    )
+  )
+
+# Check that shares sum to 100% each year
+value_shares %>%
+  group_by(sector, year) %>%
+  summarise(
+    total_share = sum(value_share),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    min_share = min(total_share),
+    max_share = max(total_share)
+  )
+
+```
+
+
+```{r}
+fmp_colors <- c(
+  "Groundfish" = "#2a78d6",
+  "Salmon" = "#eb6834",
+  "Highly migratory species" = "#1baf7a",
+  "Coastal pelagics" = "#008300",
+  "Dungeness crab" = "#eda100",
+  "Shrimp" = "#e87ba4",
+  "Shellfish" = "#8a63d2",
+  "Other/non-FMP" = "#9a9a94"
+)
+
+fig1 <- ggplot(
+  value_shares,
+  aes(
+    x = year,
+    y = value_share,
+    fill = fmp_name
+  )
+) +
+  geom_area(
+  aes(group = fmp_name),
+  position = "stack",
+  color = NA
+) +
+  facet_wrap(
+    ~sector,
+    ncol = 1
+  ) +
+  scale_fill_manual(
+    values = fmp_colors,
+    breaks = unname(fmp_labels[fmp_order])
+  ) +
+  scale_x_continuous(
+    breaks = seq(1995, 2020, 5),
+    expand = expansion(mult = 0.01)
+  ) +
+  scale_y_continuous(
+  labels = scales::percent,
+  breaks = seq(0, 1, 0.25),
+  expand = expansion(mult = 0)
+) +
+coord_cartesian(ylim = c(0, 1)) +
+  labs(
+    x = "Year",
+    y = "Share of value",
+    fill = NULL
+  ) +
+  guides(
+    fill = guide_legend(nrow = 2)
+  ) +
+  theme_fishbull +
+  theme(
+    legend.position = "bottom"
+  )
+
+fig1
+
+# Save to the outputs folder
+save_figure(
+  fig1,
+  "fig1_value_share_by_fmp",
+  width = 6.5,
+  height = 6.5
+)
+
+```
+
+
+
+
+# 3.3 Product Forms
+
+```{r}
+form_levels <- c(
+  "whole / live",
+  "dressed / headed and gutted",
+  "fillet / steak",
+  "meat, peeled, shucked, sections",
+  "canned",
+  "smoked / cured",
+  "further processed",
+  "roe",
+  "meal, oil, bait, pet food",
+  "other / unclassified"
+)
+
+
+# Calculate annual product form shares within each FMP
+form_share_by_year <- function(panel) {
+
+  form_values <- panel %>%
+    filter(
+      between(year, year_start, year_end),
+      fmp != "OTHR"
+    ) %>%
+    group_by(year, fmp, form) %>%
+    summarise(
+      real_value = sum(real, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  form_values %>%
+    complete(
+      year = study_years,
+      fmp = fmp_order[fmp_order != "OTHR"],
+      form = form_levels,
+      fill = list(real_value = 0)
+    ) %>%
+    group_by(year, fmp) %>%
+    mutate(
+      total_value = sum(real_value),
+      value_share = if (sum(real_value) > 0) {
+        real_value / sum(real_value)
+      } else {
+        rep(NA_real_, n())
+      }
+    ) %>%
+    ungroup() %>%
+    mutate(
+      fmp_name = factor(
+        unname(fmp_labels[fmp]),
+        levels = unname(fmp_labels[fmp_order])
+      ),
+      form = factor(form, levels = rev(form_levels))
+    )
+}
+
+# Main analysis
+form_shares <- form_share_by_year(pp_comparable)
+
+# Unfiltered analysis for sensitivity comparison
+form_shares_unfiltered <- form_share_by_year(pp_full)
+
+# Check that shares sum to 100%
+form_shares %>%
+  group_by(fmp_name, year) %>%
+  summarise(
+    total_share = sum(value_share),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    min_share = min(total_share, na.rm = TRUE),
+    max_share = max(total_share, na.rm = TRUE),
+    missing_years = sum(is.na(total_share))
+  )
+
+
+```
+
+
+```{r}
+# Product-form colors
+form_colors <- c(
+  "whole / live" = "#cde2fb",
+  "dressed / headed and gutted" = "#86b6ef",
+  "fillet / steak" = "#2a78d6",
+  "meat, peeled, shucked, sections" = "#1c5cab",
+  "canned" = "#eb6834",
+  "smoked / cured" = "#eda100",
+  "further processed" = "#1baf7a",
+  "roe" = "#e87ba4",
+  "meal, oil, bait, pet food" = "#9a9a94",
+  "other / unclassified" = "#dddddd"
+)
+
+# Main product form figure
+fig2 <- ggplot(
+  form_shares,
+  aes(
+    x = year,
+    y = value_share,
+    fill = form,
+    group = form
+  )
+) +
+  geom_area(
+    position = "stack",
+    color = NA
+  ) +
+  facet_wrap(
+    ~fmp_name,
+    ncol = 2
+  ) +
+  scale_fill_manual(
+    values = form_colors,
+    breaks = form_levels
+  ) +
+  scale_x_continuous(
+    breaks = seq(1995, 2020, 5),
+    expand = expansion(mult = 0.01)
+  ) +
+  scale_y_continuous(
+    labels = scales::percent,
+    breaks = seq(0, 1, 0.25),
+    expand = expansion(mult = 0)
+  ) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(
+    x = "Year",
+    y = "Share of processed value",
+    fill = NULL
+  ) +
+  guides(
+    fill = guide_legend(ncol = 2)
+  ) +
+  theme_fishbull +
+  theme(
+    legend.position = "bottom"
+  )
+
+fig2
+
+save_figure(
+  fig2,
+  "fig2_product_form_by_fmp",
+  width = 6.5,
+  height = 8
+)
+
+```
+
+
+
+
+
+
+# 3.4 Processing employment seasonality
+
+```{r}
+# Total processed value by plant across the study period
+plant_total_season <- wc_panel %>%
+  group_by(pp_idnum) %>%
+  summarise(
+    total_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Comparable processed value by plant and FMP
+plant_fmp_season <- pp_comparable %>%
+  group_by(pp_idnum, fmp) %>%
+  summarise(
+    comparable_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(plant_total_season, by = "pp_idnum") %>%
+  mutate(
+    value_share = if_else(
+      total_value > 0,
+      comparable_value / total_value,
+      NA_real_
+    )
+  )
+
+# Stable dominant FMP at least 50% of total plant value
+# OTHR remains in the denominator but is not a dominant category
+main_fmp_season <- plant_fmp_season %>%
+  filter(
+    !is.na(value_share),
+    value_share >= 0.5,
+    fmp != "OTHR"
+  ) %>%
+  group_by(pp_idnum) %>%
+  filter(n() == 1) %>% 
+  ungroup() %>%
+  select(pp_idnum, fmp, value_share)
+
+# Check classification counts
+main_fmp_season %>%
+  count(fmp, name = "n_plants") %>%
+  arrange(match(fmp, fmp_order))
+
+```
+
+
+```{r}
+# Join monthly employment to stable plant classifications
+employment_season <- employment_monthly %>%
+  filter(between(year, year_start, year_end)) %>%
+  inner_join(
+    main_fmp_season %>% select(pp_idnum, fmp),
+    by = "pp_idnum"
+  ) %>%
+  group_by(pp_idnum, year, fmp) %>%
+  mutate(
+    months_reported = sum(!is.na(employees)),
+    mean_annual_emp = if (all(is.na(employees))) {
+      NA_real_
+    } else {
+      mean(employees, na.rm = TRUE)
+    }
+  ) %>%
+  ungroup() %>%
+  filter(
+    months_reported >= 10,
+    !is.na(mean_annual_emp),
+    mean_annual_emp > 0
+  ) %>%
+  mutate(
+    emp_index = employees / mean_annual_emp
+  )
+
+# Average standardized employment across plant-years
+employment_profile <- employment_season %>%
+  filter(!is.na(emp_index)) %>%
+  group_by(fmp, month) %>%
+  summarise(
+    profile = mean(emp_index),
+    n_observations = n(),
+    .groups = "drop"
+  )
+
+# Number of plants and plant-years contributing to each FMP
+employment_season_coverage <- employment_season %>%
+  distinct(pp_idnum, year, fmp) %>%
+  group_by(fmp) %>%
+  summarise(
+    n_plants = n_distinct(pp_idnum),
+    n_plant_years = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(match(fmp, fmp_order))
+
+employment_season_coverage
+
+
+```
+
+
+
+```{r}
+# Monthly pacfin landings seasonality
+landings_season <- pacfin_monthly %>%
+  filter(
+    between(PACFIN_YEAR, year_start, year_end),
+    MANAGEMENT_GROUP_CODE != "CRAB" |
+      PACFIN_SPECIES_CODE == "DCRB"
+  ) %>%
+  group_by(
+    year = PACFIN_YEAR,
+    fmp = MANAGEMENT_GROUP_CODE,
+    month = MONTH
+  ) %>%
+  summarise(
+    landed_mt = sum(
+      TOTAL_LANDED_WEIGHT_MTONS,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  filter(fmp %in% fmp_order) %>%
+  group_by(year, fmp) %>%
+  complete(
+    month = 1:12,
+    fill = list(landed_mt = 0)
+  ) %>%
+  mutate(
+    annual_monthly_mean = mean(landed_mt),
+    landings_index = if_else(
+      annual_monthly_mean > 0,
+      landed_mt / annual_monthly_mean,
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+# Average standardized landings across years
+landings_profile <- landings_season %>%
+  filter(!is.na(landings_index)) %>%
+  group_by(fmp, month) %>%
+  summarise(
+    profile = mean(landings_index),
+    n_years = n(),
+    .groups = "drop"
+  )
+
+# Check number of years contributing to each group
+landings_season %>%
+  filter(!is.na(landings_index)) %>%
+  distinct(fmp, year) %>%
+  count(fmp, name = "n_years") %>%
+  arrange(match(fmp, fmp_order))
+
+```
+
+```{r}
+# Figure 3 - Landings versus employment seasonality
+figure_fmps <- employment_season_coverage %>%
+  filter(n_plants >= 3) %>%
+  pull(fmp)
+
+# Prepare data for plotting
+employment_plot <- employment_profile %>%
+  filter(fmp %in% figure_fmps) %>%
+  mutate(
+    fmp_name = factor(
+      unname(fmp_labels[fmp]),
+      levels = unname(fmp_labels[fmp_order])
+    )
+  )
+
+landings_plot <- landings_profile %>%
+  filter(fmp %in% figure_fmps) %>%
+  mutate(
+    fmp_name = factor(
+      unname(fmp_labels[fmp]),
+      levels = unname(fmp_labels[fmp_order])
+    )
+  )
+
+# Figure 3
+fig3 <- ggplot() +
+  geom_hline(
+    yintercept = 1,
+    color = "grey60",
+    linewidth = 0.3
+  ) +
+  geom_area(
+    data = landings_plot,
+    aes(
+      x = month,
+      y = profile,
+      fill = "Landings"
+    ),
+    alpha = 0.45
+  ) +
+  geom_line(
+    data = employment_plot,
+    aes(
+      x = month,
+      y = profile,
+      color = "Employment"
+    ),
+    linewidth = 0.8
+  ) +
+  geom_point(
+    data = employment_plot,
+    aes(
+      x = month,
+      y = profile,
+      color = "Employment"
+    ),
+    size = 0.8
+  ) +
+  facet_wrap(~fmp_name, ncol = 3) +
+  scale_fill_manual(
+    values = c("Landings" = "#9fc4ed")
+  ) +
+  scale_color_manual(
+    values = c("Employment" = "#b6300f")
+  ) +
+  scale_x_continuous(
+    breaks = 1:12,
+    labels = substr(month.abb, 1, 1)
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "Month",
+    y = "Monthly value / annual monthly mean",
+    fill = NULL,
+    color = NULL
+  ) +
+  theme_fishbull +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_text(size = 7)
+  )
+
+fig3
+
+save_figure(
+  fig3,
+  "fig3_landings_vs_employment",
+  width = 6.5,
+  height = 4.5
+)
+
+```
+
+
+```{r}
+# Employment seasonality summary table
+employment_seasonality_table <- employment_profile %>%
+  group_by(fmp) %>%
+  summarise(
+    peak_month = month.abb[month[which.max(profile)]],
+    trough_month = month.abb[month[which.min(profile)]],
+    peak_to_trough = max(profile) / min(profile),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    employment_season_coverage,
+    by = "fmp"
+  ) %>%
+  mutate(
+    management_group = unname(fmp_labels[fmp])
+  ) %>%
+  arrange(desc(peak_to_trough))
+
+kable(
+  employment_seasonality_table %>%
+    select(
+      management_group,
+      n_plants,
+      n_plant_years,
+      peak_month,
+      trough_month,
+      peak_to_trough
+    ),
+  digits = 2
+)
+
+```
+
+
+
+
+# 3.5 Plant Portfolios
+
+```{r}
+
+# Total processing volume, including non-comparable products
+plant_year_size <- wc_panel %>%
+  group_by(pp_idnum, year) %>%
+  summarise(
+    total_pounds = sum(pounds, na.rm = TRUE),
+    total_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Portfolio breadth based on comparable products
+plant_year_portfolio <- pp_comparable %>%
+  filter(!is.na(real), real > 0) %>%
+  group_by(pp_idnum, year) %>%
+  summarise(
+    n_fmps = n_distinct(fmp),
+    n_species = n_distinct(
+      species[!is.na(species) & species != ""]
+    ),
+    n_products = n_distinct(pp_code),
+    comparable_value = sum(real, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Combine portfolio breadth with total processor size
+plant_year_diversity <- plant_year_size %>%
+  left_join(
+    plant_year_portfolio,
+    by = c("pp_idnum", "year")
+  ) %>%
+  mutate(
+    comparable_share = if_else(
+      total_value > 0,
+      comparable_value / total_value,
+      NA_real_
+    ),
+    n_fmps = replace_na(n_fmps, 0L),
+    n_species = replace_na(n_species, 0L),
+    n_products = replace_na(n_products, 0L)
+  )
+
+# Check portfolio coverage
+plant_year_diversity %>%
+  summarise(
+    total_plant_years = n(),
+    with_comparable = sum(n_fmps > 0),
+    without_comparable = sum(n_fmps == 0),
+    pct_with_comparable = 100 * mean(n_fmps > 0)
+  )
+
+```
+
+
+```{r}
+
+
+# Figure 4a Portfolio breadth over time
+portfolio_trends <- plant_year_diversity %>%
+  filter(n_fmps > 0) %>%
+  mutate(
+    portfolio_breadth = case_when(
+      n_fmps == 1 ~ "1 group",
+      n_fmps == 2 ~ "2 groups",
+      n_fmps == 3 ~ "3 groups",
+      n_fmps >= 4 ~ "4+ groups"
+    ),
+    portfolio_breadth = factor(
+      portfolio_breadth,
+      levels = c("1 group", "2 groups", "3 groups", "4+ groups")
+    )
+  ) %>%
+  count(year, portfolio_breadth, name = "n_plant_years") %>%
+  complete(
+    year = year_start:year_end,
+    portfolio_breadth,
+    fill = list(n_plant_years = 0)
+  ) %>%
+  group_by(year) %>%
+  mutate(
+    share = n_plant_years / sum(n_plant_years)
+  ) %>%
+  ungroup()
+
+# Plot
+fig4a <- ggplot(
+  portfolio_trends,
+  aes(
+    x = year,
+    y = share,
+    color = portfolio_breadth
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  scale_color_manual(
+    values = c(
+      "1 group" = "#00467f",
+      "2 groups" = "#008998",
+      "3 groups" = "#cc9c4a",
+      "4+ groups" = "#b65b50"
+    )
+  ) +
+  scale_y_continuous(
+    labels = scales::percent,
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  scale_x_continuous(
+    breaks = seq(1995, 2020, 5)
+  ) +
+  labs(
+    x = "Year",
+    y = "Share of plant-years",
+    color = NULL
+  ) +
+  theme_fishbull
+
+fig4a
+
+```
+
+
+```{r}
+
+# Figure 4b diversity by processing-volume quartile
+# Assign annual size quartiles using total reported pounds
+plant_year_diversity <- plant_year_diversity %>%
+  group_by(year) %>%
+  mutate(
+    size_quartile = factor(
+      ntile(total_pounds, 4),
+      levels = 1:4,
+      labels = c("Q1", "Q2", "Q3", "Q4")
+    )
+  ) %>%
+  ungroup()
+
+# Mean diversity among plant-years with comparable products
+diversity_by_size <- plant_year_diversity %>%
+  filter(n_fmps > 0) %>%
+  group_by(size_quartile) %>%
+  summarise(
+    n_plant_years = n(),
+    mean_fmps = mean(n_fmps),
+    mean_species = mean(n_species),
+    mean_products = mean(n_products),
+    .groups = "drop"
+  )
+
+# Convert to long format
+diversity_plot_data <- diversity_by_size %>%
+  pivot_longer(
+    cols = c(mean_fmps, mean_species, mean_products),
+    names_to = "diversity_type",
+    values_to = "mean_count"
+  ) %>%
+  mutate(
+    diversity_type = factor(
+      diversity_type,
+      levels = c("mean_fmps", "mean_species", "mean_products"),
+      labels = c("Management groups", "Species", "Product codes")
+    )
+  )
+
+fig4b <- ggplot(
+  diversity_plot_data,
+  aes(
+    x = size_quartile,
+    y = mean_count,
+    fill = diversity_type
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Management groups" = "#00467f",
+      "Species" = "#008998",
+      "Product codes" = "#cc9c4a"
+    )
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "Annual processing-volume quartile",
+    y = "Mean number reported",
+    fill = NULL
+  ) +
+  theme_fishbull
+
+fig4b
+
+```
+
+
+```{r}
+# Figure 4 - Portfolio breadth and processor diversity
+fig4a <- fig4a +
+  theme(legend.position = "bottom")
+
+fig4b <- fig4b +
+  theme(legend.position = "bottom")
+
+# Combine panels
+fig4 <- patchwork::wrap_plots(
+  fig4a,
+  fig4b,
+  ncol = 1
+) +
+  patchwork::plot_annotation(tag_levels = "A")
+
+fig4
+
+# Save figure
+save_figure(
+  fig4,
+  "fig4_processor_portfolios",
+  width = 6.5,
+  height = 7
+)
+
+```
+
+
+# 3.6 Spatial distribution
+
+```{r}
+
+manual_cities <- tribble(
+  ~city,               ~iopac,
+  "VERNON",             "Los Angeles",
+  "SANTA FE SPRINGS",   "Los Angeles",
+  "LOS ANGELES",        "Los Angeles",
+  "WILMINGTON",         "Los Angeles",
+  "RANCHO DOMINGUEZ",   "Los Angeles",
+  "ANAHEIM",            "Los Angeles",
+  "HUNTINGTON PARK",    "Los Angeles",
+  "CITY OF INDUSTRY",   "Los Angeles",
+  "WARRENTON",          "Astoria",
+  "HAMMOND",            "Astoria",
+  "WATSONVILLE",        "Monterey",
+  "SALINAS",            "Monterey",
+  "MORGAN HILL",        "Monterey",
+  "FRESNO",             "Monterey",
+  "REDMOND",            "Puget Sound",
+  "RENTON",             "Puget Sound",
+  "SUMNER",             "Puget Sound",
+  "FIFE",               "Puget Sound",
+  "KENT",               "Puget Sound",
+  "BURLINGTON",         "Puget Sound",
+  "BAINBRIDGE ISLAND",  "Puget Sound",
+  "FEDERAL WAY",        "Puget Sound",
+  "EDMONDS",            "Puget Sound",
+  "ILWACO",             "Columbia River",
+  "WOODLAND",           "Columbia River",
+  "PORTLAND",           "Columbia River",
+  "CLACKAMAS",          "Columbia River",
+  "SALEM",              "Columbia River",
+  "SOUTH BEND",         "WA Coast",
+  "BAY CENTER",         "WA Coast",
+  "CHARLESTON",         "Coos Bay",
+  "HAYWARD",            "San Francisco",
+  "SAN JOSE",           "San Francisco",
+  "SACRAMENTO",         "San Francisco",
+  "YUBA CITY",          "San Francisco",
+  "EL GRANADA",         "San Francisco",
+  "SANTA ROSA",         "Bodega Bay",
+  "BAY CITY",           "Tillamook"
+)
+
+# Standardize IO-PAC port-group names
+standardize_iopac <- function(x) {
+  x <- str_to_title(str_squish(x))
+
+  recode(
+    x,
+    "Wa Coast" = "WA Coast",
+    "North Wa Coast" = "North WA Coast",
+    "Morro" = "Morro Bay",
+    "South And Central Wa Coast" = "WA Coast"
+  )
+}
+
+# City to IOPAC lookup
+city_iopac <- bind_rows(
+  iopac_lt %>%
+    transmute(
+      city = str_to_upper(str_squish(pacfin_port_name)),
+      iopac = standardize_iopac(iopac)
+    ),
+  iopac_lt %>%
+    transmute(
+      city = str_to_upper(str_squish(pacfin_port_description)),
+      iopac = standardize_iopac(iopac)
+    ),
+  manual_cities %>%
+    mutate(iopac = standardize_iopac(iopac))
+) %>%
+  filter(!is.na(city), city != "", !is.na(iopac)) 
+
+
+city_iopac <- city_iopac %>%
+  distinct(city, .keep_all = TRUE)
+
+# Prepare West Coast plant addresses
+plant_locations <- pp_address %>%
+  mutate(
+    pp_idnum = as.character(pp_idnum),
+    state = coalesce(
+      na_if(str_squish(plant_state_abrv), ""),
+      na_if(str_squish(state_abrv), "")
+    ),
+    city = str_to_upper(str_squish(coalesce(
+      na_if(str_squish(plant_city), ""),
+      na_if(str_squish(city), "")
+    )))
+  ) %>%
+  filter(state %in% c("WA", "OR", "CA")) %>%
+  select(pp_idnum, state, city) %>%
+  distinct()
+
+# Check for multiple locations per plant
+plant_locations %>%
+  count(pp_idnum) %>%
+  filter(n > 1)
+
+stopifnot(!anyDuplicated(plant_locations$pp_idnum))
+
+# Assign each plant to a port group
+plant_locations <- plant_locations %>%
+  left_join(
+    city_iopac,
+    by = "city"
+  ) %>%
+  mutate(
+    manually_assigned = city %in% manual_cities$city
+  )
+
+# Check geographic coverage
+plant_locations %>%
+  summarise(
+    n_plants = n(),
+    mapped = sum(!is.na(iopac)),
+    unmapped = sum(is.na(iopac)),
+    manually_assigned = sum(manually_assigned)
+  )
+
+```
+
+
+
+```{r}
+
+# Assign IO-PAC groups to processing records
+processing_spatial <- wc_panel %>%
+  inner_join(
+    plant_locations %>%
+      filter(!is.na(iopac)) %>%
+      select(pp_idnum, iopac, manually_assigned),
+    by = "pp_idnum"
+  )
+
+# Primary comparable sample
+processing_spatial_comparable <- processing_spatial %>%
+  filter(wc_comparable)
+
+# Processing coverage by geographic assignment
+spatial_coverage <- tibble(
+  total_plants = n_distinct(wc_panel$pp_idnum),
+
+  mapped_plants = n_distinct(
+    processing_spatial$pp_idnum
+  ),
+
+  comparable_pounds_total = sum(
+    pp_comparable$pounds, na.rm = TRUE
+  ),
+
+  comparable_pounds_mapped = sum(
+    processing_spatial_comparable$pounds,
+    na.rm = TRUE
+  ),
+
+  comparable_pounds_manual = sum(
+    processing_spatial_comparable$pounds[
+      processing_spatial_comparable$manually_assigned
+    ],
+    na.rm = TRUE
+  )
+) %>%
+  mutate(
+    pct_comparable_pounds_mapped =
+      100 * comparable_pounds_mapped /
+      comparable_pounds_total,
+
+    pct_mapped_pounds_manual =
+      100 * comparable_pounds_manual /
+      comparable_pounds_mapped
+  )
+
+spatial_coverage
+
+```
+
+```{r}
+
+# PacFIN landings by IO-PAC port group
+landings_spatial <- pacfin_monthly %>%
+  filter(
+    between(PACFIN_YEAR, year_start, year_end),
+    MANAGEMENT_GROUP_CODE %in% fmp_order,
+    !is.na(IOPAC_PORT_GROUP)
+  ) %>%
+  mutate(
+    iopac = standardize_iopac(IOPAC_PORT_GROUP)
+  ) %>%
+  filter(
+    !is.na(iopac),
+    !iopac %in% c("Na", "Unknown Ports", "")
+  ) %>%
+  group_by(
+    year = PACFIN_YEAR,
+    fmp = MANAGEMENT_GROUP_CODE,
+    iopac
+  ) %>%
+  summarise(
+    landed_mt = sum(
+      TOTAL_LANDED_WEIGHT_MTONS,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+# Dungeness only landings for the comparable analysis
+landings_spatial_comparable <- pacfin_monthly %>%
+  filter(
+    between(PACFIN_YEAR, year_start, year_end),
+    MANAGEMENT_GROUP_CODE %in% fmp_order,
+    MANAGEMENT_GROUP_CODE != "CRAB" |
+      PACFIN_SPECIES_CODE == "DCRB",
+    !is.na(IOPAC_PORT_GROUP)
+  ) %>%
+  mutate(
+    iopac = standardize_iopac(IOPAC_PORT_GROUP)
+  ) %>%
+  filter(
+    !is.na(iopac),
+    !iopac %in% c("Na", "Unknown Ports", "")
+  ) %>%
+  group_by(
+    year = PACFIN_YEAR,
+    fmp = MANAGEMENT_GROUP_CODE,
+    iopac
+  ) %>%
+  summarise(
+    landed_mt = sum(
+      TOTAL_LANDED_WEIGHT_MTONS,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+# Check port group names
+setdiff(
+  unique(processing_spatial$iopac),
+  unique(landings_spatial$iopac)
+)
+
+setdiff(
+  unique(landings_spatial$iopac),
+  unique(processing_spatial$iopac)
+)
+
+# Shared geographic universe
+iopac_all <- sort(unique(c(
+  processing_spatial$iopac,
+  landings_spatial$iopac
+)))
+
+n_ports <- length(iopac_all)
+
+print(iopac_all)
+cat("Number of port groups:", n_ports, "\n")
+
+stopifnot(n_ports == 19)
+
+```
+
+```{r}
+# Normalized Theil index
+normalized_theil <- function(data, value_col) {
+
+  data %>%
+    group_by(year, fmp, iopac) %>%
+    summarise(
+      volume = sum(.data[[value_col]], na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    complete(
+      year = year_start:year_end,
+      fmp = fmp_order,
+      iopac = iopac_all,
+      fill = list(volume = 0)
+    ) %>%
+    group_by(year, fmp) %>%
+    mutate(
+      total_volume = sum(volume),
+      share = if_else(
+        total_volume > 0,
+        volume / total_volume,
+        NA_real_
+      ),
+      contribution = if_else(
+        !is.na(share) & share > 0,
+        share * log(n_ports * pmax(share, 1e-12)),
+        0
+      )
+    ) %>%
+    summarise(
+      theil = if (first(total_volume) > 0) {
+        sum(contribution) / log(n_ports)
+      } else {
+        NA_real_
+      },
+      .groups = "drop"
+    )
+}
+
+# Processing concentration
+theil_processing <- normalized_theil(
+  processing_spatial_comparable,
+  "pounds"
+) %>%
+  rename(theil_processing = theil)
+
+# Landings concentration
+theil_landings <- normalized_theil(
+  landings_spatial_comparable,
+  "landed_mt"
+) %>%
+  rename(theil_landings = theil)
+
+# Combine processing and landings
+theil_comparable <- theil_processing %>%
+  left_join(
+    theil_landings,
+    by = c("year", "fmp")
+  )
+
+# Validate concentration estimates
+theil_comparable %>%
+  summarise(
+    missing_processing = sum(is.na(theil_processing)),
+    missing_landings = sum(is.na(theil_landings)),
+    min_processing = min(theil_processing, na.rm = TRUE),
+    max_processing = max(theil_processing, na.rm = TRUE),
+    min_landings = min(theil_landings, na.rm = TRUE),
+    max_landings = max(theil_landings, na.rm = TRUE)
+  )
+
+stopifnot(
+  all(
+    between(
+      theil_comparable$theil_processing,
+      -1e-10, 1 + 1e-10
+    ) | is.na(theil_comparable$theil_processing)
+  ),
+  all(
+    between(
+      theil_comparable$theil_landings,
+      -1e-10, 1 + 1e-10
+    ) | is.na(theil_comparable$theil_landings)
+  )
+)
+
+```
+
+```{r}
+# Figure 5 - Geographic concentration
+
+theil_plot <- theil_comparable %>%
+  filter(fmp != "OTHR") %>%
+  pivot_longer(
+    cols = c(theil_processing, theil_landings),
+    names_to = "series",
+    values_to = "theil"
+  ) %>%
+  mutate(
+    series = recode(
+      series,
+      theil_processing = "Processing",
+      theil_landings = "Landings"
+    ),
+    management_group = factor(
+      unname(fmp_labels[fmp]),
+      levels = unname(fmp_labels[fmp_order[fmp_order != "OTHR"]])
+    )
+  )
+
+fig5 <- ggplot(
+  theil_plot,
+  aes(
+    x = year,
+    y = theil,
+    color = series
+  )
+) +
+  geom_line(linewidth = 0.65, na.rm = TRUE) +
+  facet_wrap(
+    ~management_group,
+    ncol = 2
+  ) +
+  scale_color_manual(
+    values = c(
+      "Processing" = "#00467f",
+      "Landings" = "#cc9c4a"
+    )
+  ) +
+  scale_x_continuous(
+    breaks = seq(1995, 2020, 5)
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, 1, 0.25)
+  ) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(
+    x = "Year",
+    y = "Normalized Theil index",
+    color = NULL
+  ) +
+  theme_fishbull +
+  theme(
+    legend.position = "bottom"
+  )
+
+fig5
+
+save_figure(
+  fig5,
+  "fig5_spatial_theil",
+  width = 6.5,
+  height = 7.5
+)
+
+```
+
+
+
+
+
+

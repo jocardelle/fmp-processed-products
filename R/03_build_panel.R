@@ -84,8 +84,11 @@ wc_plants <- read_xlsx(here("data", "pp_address_23.xlsx")) %>%
 # Step 2: Products ----
 # Management group, product form and origin tags, one row per product code
 
-products <- read_csv(here("outputs", "product_context_flags.csv"),
-                     show_col_types = FALSE) %>%
+
+products <- read_csv(
+  here("outputs", "product_context_flags.csv"),
+  show_col_types = FALSE
+) %>%
   transmute(
     pp_code = as.character(product_code),
     pp_dscp = product_description,
@@ -95,6 +98,9 @@ products <- read_csv(here("outputs", "product_context_flags.csv"),
     form = product_form,
     alaska_species_grnd,
     hms_canned,
+    atlantic_salmon,
+    non_wc_species,
+    aquaculture_exclude,  # <-- NEW: bring this flag into the panel
     single_species
   ) %>%
   distinct(pp_code, .keep_all = TRUE)
@@ -129,6 +135,9 @@ wc_panel <- pp_processed %>%
     real = dollars * deflator_2023 / deflator,
     era = assign_era(year),
     wc_comparable = case_when(
+      coalesce(atlantic_salmon, FALSE) ~ FALSE,
+      coalesce(non_wc_species, FALSE) ~ FALSE,
+      coalesce(aquaculture_exclude, FALSE) ~ FALSE,
       fmp == "GRND" ~ alaska_species_grnd %in% FALSE,
       fmp == "HMSP" ~ hms_canned %in% FALSE,
       fmp == "CRAB" ~ single_species %in% "dungeness only",
@@ -186,3 +195,4 @@ disclosure_screen %>%
   group_by(fmp_name) %>%
   summarize(years = n(), max_top1 = round(max(top1), 2), min_n = min(n_plants)) %>%
   print()
+

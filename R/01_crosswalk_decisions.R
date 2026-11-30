@@ -591,3 +591,4 @@ table1 <- s1 %>%
   arrange(management_group)
 write_csv(table1, here("outputs", "table1_management_groups.csv"))
 print(table1)
+

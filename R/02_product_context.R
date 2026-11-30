@@ -27,12 +27,19 @@
 #   4. focal_line - the 19 product lines followed individually in the trade
 #      paper (WC-origin raw material or the main import-competing products).
 #   5. single_species - squid-only (CPS) and Dungeness-only (crab) series.
+#   6. atlantic_salmon - Atlantic salmon products identified from the
+#      detailed product description. Excluded from WC-comparable
+#      analyses because they are not part of West Coast wild Pacific
+#      salmon fisheries.
 #
 # CAVEATS:
 #   - The Alaska proxy is one-directional: Alaska fish of shared species
 #     (sablefish, rockfish, flatfish) stays untagged, so it understates the
 #     Alaska share.
-#   - Salmon cannot be split - the same species come from both origins.
+#   - Atlantic salmon can be identified and excluded using the detailed
+#     product description. However, Pacific salmon cannot be reliably
+#     separated by harvest origin. Alaska-origin Pacific salmon may
+#     remain in the WC-comparable subset.
 #   - Not-canned HMS still contains imports.
 #   - At-sea processors (coded to WA) are a plant-level drop, not a product
 #     tag; that is applied downstream on the project volume, where plant
@@ -63,14 +70,28 @@ products <- s1 %>%
 # Groundfish species that, on the West Coast, are mostly Alaska product
 # reported by Seattle-addressed firms.
 
-ak_species <- c("POLLOCK", "COD", "ATKA", "TURBOT", "GRENADIER", "CAPELIN")
+ak_species <- c("POLLOCK", "ATKA", "TURBOT", "CAPELIN")
 
 products <- products %>%
   mutate(
     alaska_species_grnd = management_group == "GRND" & species_word %in% ak_species
   )
 
-# Step 2: HMS canning complex ----
+
+# Step 2: Atlantic salmon ----
+# Atlantic salmon is not part of the West Coast wild Pacific salmon
+# fisheries. Exclude explicitly identified Atlantic salmon from the
+# WC-comparable subset, while retaining it in the full dataset.
+
+products <- products %>%
+  mutate(
+    atlantic_salmon = management_group == "SAMN" &
+      str_detect(
+        str_to_upper(coalesce(product_description, "")),
+        "SALMON\\s+ATLANTIC"
+      )
+  )
+# Step 3: HMS canning complex ----
 # Canned HMS is the tuna canning complex; its raw material is largely
 # foreign or Pacific-wide, not the West Coast troll fishery.
 
@@ -79,7 +100,45 @@ products <- products %>%
     hms_canned = management_group == "HMSP" & product_form == "canned"
   )
 
-# Step 3: Trade exposure class ----
+# Step 4: Non-West Coast species ----
+# Species not associated with WA, OR, or CA fisheries.
+# Retain unclassified products and species with ambiguous origins.
+
+non_wc_patterns <- c(
+  # Atlantic groundfish
+  "^FLOUNDERS (SUMMER|YELLOWTAIL)\\b",
+  "^HAKE (SILVER|WHITE)\\b",
+  "^OCEAN PERCH ATL(ANTIC)?\\b",
+  "^POLLOCK ATLANTIC\\b",
+  
+  # Other Atlantic species
+  "^CUSK\\b",
+  "^HADDOCK\\b",
+  "^LOBSTER AMERICAN\\b",
+  "^MACKEREL ATLANTIC\\b",
+  "^SCUP OR PORGY\\b",
+  "^SEATROUT (SPOTTED|WEAKFISH)\\b",
+  "^TILEFISH\\b",
+  
+  # Other non-West Coast species
+  "^ORANGE ROUGHY\\b",
+  "^PATAGONIAN TOOTHFISH\\b",
+  
+  # Atlantic shellfish
+  "^CLAMS SURF\\b",
+  "^SCALLOPS CALICO\\b"
+)
+
+products <- products %>%
+  mutate(
+    non_wc_species = str_detect(
+      str_to_upper(coalesce(product_description, "")),
+      str_c(non_wc_patterns, collapse = "|")
+    ),
+    aquaculture_exclude = species_word %in% c("TILAPIA", "TROUT"),
+  )
+
+# Step 5: Trade exposure class ----
 # Classified from the survey's group name. Rules run in order, first match
 # wins. Breaded and peeled shrimp, shucked oysters, salmon fillet and fish
 # sticks compete with imports; anything unmatched falls to
@@ -98,7 +157,7 @@ products <- products %>%
   ) %>%
   select(-g)
 
-# Step 4: Focal product lines ----
+# Step 6: Focal product lines ----
 # Lines followed individually: raw material is unambiguously West Coast, or
 # the line is one of the main import-competing products.
 
@@ -115,7 +174,7 @@ products <- products %>%
     focal_line = group_name %in% focal_lines
   )
 
-# Step 5: Single-species series ----
+# Step 7: Single-species series ----
 # Robustness series that drop the mixed parts of two FMPs: squid only for
 # coastal pelagics, Dungeness only for crab (CRAB also holds king and snow
 # crab product).
@@ -139,21 +198,29 @@ products %>%
   count(species_word) %>%
   print()
 
-# Check 2: HMS products, canned vs not ----
+# Check 2: Atlantic salmon products ----
+products %>%
+  filter(atlantic_salmon) %>%
+  select(product_description, management_group) %>%
+  print()
+
+
+# Check 3: HMS products, canned vs not ----
 products %>%
   filter(management_group == "HMSP") %>%
   count(hms_canned) %>%
   print()
 
-# Check 3: Trade exposure classes ----
+
+# Check 4: Trade exposure classes ----
 products %>%
   count(trade_exposure, sort = TRUE) %>%
   print()
 
-# Check 4: Focal lines missing from pp_names group names (should be empty) ----
+# Check 5: Focal lines missing from pp_names group names (should be empty) ----
 print(setdiff(focal_lines, products$group_name))
 
-# Check 5: Single-species series ----
+# Check 6: Single-species series ----
 products %>%
   filter(management_group %in% c("CPEL", "CRAB")) %>%
   count(management_group, single_species) %>%
@@ -161,3 +228,5 @@ products %>%
 
 # Save outputs ----
 write_csv(products, here("outputs", "product_context_flags.csv"))
+
+
